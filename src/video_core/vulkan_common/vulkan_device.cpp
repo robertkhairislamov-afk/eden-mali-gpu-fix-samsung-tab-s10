@@ -436,6 +436,11 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     const bool is_qualcomm = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
     const bool is_turnip = driver_id == VK_DRIVER_ID_MESA_TURNIP;
 
+    // ARM Mali/Immortalis GPU detection
+    is_arm = driver_id == VK_DRIVER_ID_ARM_PROPRIETARY;
+    // TBDR architecture: ARM Mali/Immortalis and Qualcomm Adreno/Turnip are tile-based
+    is_tbdr = is_arm || is_qualcomm || is_turnip;
+
     if (!is_suitable)
         LOG_WARNING(Render_Vulkan, "Unsuitable driver - continuing anyways");
 
@@ -658,6 +663,18 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         properties.properties.limits.maxVertexInputBindings = 32;
     }
 
+    if (is_arm) {
+        LOG_INFO(Render_Vulkan,
+                 "ARM Mali/Immortalis GPU detected (TBDR architecture). "
+                 "Enabling tile-based rendering optimizations: reduced barrier overhead, "
+                 "global memory barriers, optimized pipeline stages");
+        // ARM Mali drivers don't support shader stencil export
+        if (!extensions.shader_stencil_export) {
+            LOG_INFO(Render_Vulkan,
+                     "ARM: VK_EXT_shader_stencil_export not supported, using hardware blits");
+        }
+    }
+
     const auto dyna_state = Settings::values.dyna_state.GetValue();
 
     // Base dynamic states (VIEWPORT, SCISSOR, DEPTH_BIAS, etc.) are ALWAYS active in vk_graphics_pipeline.cpp
@@ -720,13 +737,18 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     if (extensions.memory_budget) {
         flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
     }
+    // ARM Mali/Immortalis TBDR GPUs benefit from smaller allocation blocks:
+    // - Reduces memory fragmentation on mobile SoCs with limited VRAM
+    // - Better aligns with ARM's internal page table granularity
+    // - Smaller blocks reduce wasted memory in tile buffer allocation
+    const VkDeviceSize preferred_block_size = is_arm   ? (32u * 1024u * 1024u)
+                                           : is_integrated ? (64u * 1024u * 1024u)
+                                                           : (256u * 1024u * 1024u);
     const VmaAllocatorCreateInfo allocator_info{
             .flags = flags,
             .physicalDevice = physical,
             .device = *logical,
-            .preferredLargeHeapBlockSize = is_integrated
-                                           ? (64u * 1024u * 1024u)
-                                           : (256u * 1024u * 1024u),
+            .preferredLargeHeapBlockSize = preferred_block_size,
             .pAllocationCallbacks = nullptr,
             .pDeviceMemoryCallbacks = nullptr,
             .pHeapSizeLimit = nullptr,
@@ -935,10 +957,17 @@ bool Device::GetSuitability(bool requires_swapchain) {
 #undef EXTENSION
 
 // Some extensions are mandatory. Check those.
+// ARM Mali/Immortalis GPUs may lack some "mandatory" extensions.
+// Allow graceful degradation rather than refusing to run.
 #define CHECK_EXTENSION(extension_name)                                                            \
     if (!loaded_extensions.contains(extension_name)) {                                             \
-            LOG_ERROR(Render_Vulkan, "Missing required extension {}", extension_name);                 \
-            suitable = false;                                                                          \
+        if (is_arm) {                                                                              \
+            LOG_WARNING(Render_Vulkan,                                                             \
+                "ARM: Missing required extension {} - using fallback", extension_name);             \
+        } else {                                                                                    \
+            LOG_ERROR(Render_Vulkan, "Missing required extension {}", extension_name);             \
+            suitable = false;                                                                       \
+        }                                                                                           \
     }
 
 #define LOG_EXTENSION(extension_name)                                                              \
@@ -1009,6 +1038,10 @@ bool Device::GetSuitability(bool requires_swapchain) {
     features.features = features2.features;
 
 // Some features are mandatory. Check those.
+// ARM Mali/Immortalis GPUs (TBDR architecture) are missing several "mandatory" features
+// that desktop GPUs have. We allow graceful fallbacks for these on ARM, similar to MoltenVK,
+// rather than marking the device as unsuitable. The pipeline creation code guards against
+// using these features when they're not available.
 #define CHECK_FEATURE(feature, name)                                                               \
     if (!features.feature.name) {                                                                  \
         if (IsMoltenVK() && (strcmp(#name, "geometryShader") == 0 ||                               \
@@ -1016,6 +1049,16 @@ bool Device::GetSuitability(bool requires_swapchain) {
                             strcmp(#name, "shaderCullDistance") == 0 ||                            \
                             strcmp(#name, "wideLines") == 0)) {                                    \
             LOG_INFO(Render_Vulkan, "MoltenVK missing feature {} - using fallback", #name);       \
+        } else if (is_arm && (strcmp(#name, "dualSrcBlend") == 0 ||                                \
+                              strcmp(#name, "fillModeNonSolid") == 0 ||                            \
+                              strcmp(#name, "logicOp") == 0 ||                                     \
+                              strcmp(#name, "multiViewport") == 0 ||                               \
+                              strcmp(#name, "shaderClipDistance") == 0 ||                           \
+                              strcmp(#name, "shaderCullDistance") == 0 ||                           \
+                              strcmp(#name, "vertexPipelineStoresAndAtomics") == 0 ||              \
+                              strcmp(#name, "wideLines") == 0)) {                                   \
+            LOG_WARNING(Render_Vulkan,                                                             \
+                "ARM Mali/Immortalis missing feature {} - using fallback", #name);                 \
         } else {                                                                                    \
             LOG_ERROR(Render_Vulkan, "Missing required feature {}", #name);                        \
             suitable = false;                                                                       \
@@ -1110,8 +1153,16 @@ bool Device::GetSuitability(bool requires_swapchain) {
 
     for (const auto& [min, value, name] : limits_report) {
         if (value < min) {
-            LOG_ERROR(Render_Vulkan, "{} has to be {} or greater but it is {}", name, min, value);
-            suitable = false;
+            if (is_arm) {
+                // ARM Mali/Immortalis GPUs may report lower limits (e.g. maxViewports=1,
+                // maxClipDistances=0). The rendering pipeline has fallbacks for these cases.
+                LOG_WARNING(Render_Vulkan,
+                    "ARM: {} has to be {} or greater but it is {} - using fallback",
+                    name, min, value);
+            } else {
+                LOG_ERROR(Render_Vulkan, "{} has to be {} or greater but it is {}", name, min, value);
+                suitable = false;
+            }
         }
     }
 

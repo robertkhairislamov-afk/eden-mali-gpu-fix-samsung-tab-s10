@@ -508,6 +508,11 @@ public:
         return features.primitive_topology_list_restart.primitiveTopologyPatchListRestart;
     }
 
+    /// Returns true if the device supports VK_EXT_vertex_attribute_divisor.
+    bool IsExtVertexAttributeDivisorSupported() const {
+        return extensions.vertex_attribute_divisor;
+    }
+
     /// Returns true if the device supports VK_EXT_index_type_uint8.
     bool IsExtIndexTypeUint8Supported() const {
         return extensions.index_type_uint8;
@@ -933,6 +938,18 @@ public:
         return properties.driver.driverID == VK_DRIVER_ID_MOLTENVK;
     }
 
+    /// Returns true if the GPU is an ARM Mali/Immortalis GPU.
+    bool IsArm() const noexcept {
+        return is_arm;
+    }
+
+    /// Returns true if the GPU uses a Tile-Based Deferred Rendering architecture.
+    /// ARM Mali/Immortalis and Qualcomm Adreno are TBDR GPUs. These benefit from
+    /// reduced barriers, subpass merging, and avoiding unnecessary tile flushes.
+    bool IsTBDR() const noexcept {
+        return is_tbdr;
+    }
+
     NvidiaArchitecture GetNvidiaArch() const noexcept {
         return nvidia_arch;
     }
@@ -1050,6 +1067,8 @@ private:
     bool is_integrated{};                      ///< Is GPU an iGPU.
     bool is_virtual{};                         ///< Is GPU a virtual GPU.
     bool is_non_gpu{};                         ///< Is SoftwareRasterizer, FPGA, non-GPU device.
+    bool is_arm{};                             ///< Is ARM Mali/Immortalis GPU.
+    bool is_tbdr{};                            ///< Is Tile-Based Deferred Rendering GPU.
     bool has_broken_compute{};                 ///< Compute shaders can cause crashes
     bool has_broken_cube_compatibility{};      ///< Has broken cube compatibility bit
     bool has_broken_parallel_compiling{};      ///< Has broken parallel shader compiling.

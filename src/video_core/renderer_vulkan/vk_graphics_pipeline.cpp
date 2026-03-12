@@ -284,7 +284,7 @@ GraphicsPipeline::GraphicsPipeline(
         const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state))};
         Validate();
         MakePipeline(render_pass);
-        if (pipeline_statistics) {
+        if (pipeline_statistics && !is_pipeline_failed.load(std::memory_order::relaxed)) {
             pipeline_statistics->Collect(*pipeline);
         }
 
@@ -517,6 +517,10 @@ void GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
             build_condvar.wait(lock, [this] { return is_built.load(std::memory_order::relaxed); });
         });
     }
+    if (is_pipeline_failed.load(std::memory_order::relaxed)) {
+        // Pipeline creation failed — skip this draw call silently
+        return;
+    }
     const bool is_rescaling{texture_cache.IsRescaling()};
     const bool update_rescaling{scheduler.UpdateRescaling(is_rescaling)};
     const bool bind_pipeline{scheduler.UpdateGraphicsPipeline(this)};
@@ -626,8 +630,16 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         .vertexBindingDivisorCount = static_cast<u32>(vertex_binding_divisors.size()),
         .pVertexBindingDivisors = vertex_binding_divisors.data(),
     };
-    if (!vertex_binding_divisors.empty()) {
+    // ARM Mali/Immortalis GPUs may lack VK_EXT_vertex_attribute_divisor.
+    // Only chain the divisor struct if the extension is actually available.
+    // Without it, instanced rendering with non-1 divisors will use divisor=1
+    // (every instance gets new data), which is visually close for most cases.
+    const bool has_vertex_divisor_ext = device.IsExtVertexAttributeDivisorSupported();
+    if (!vertex_binding_divisors.empty() && has_vertex_divisor_ext) {
         vertex_input_ci.pNext = &input_divisor_ci;
+    } else if (!vertex_binding_divisors.empty() && !has_vertex_divisor_ext) {
+        // Clear divisors — the extension struct would crash without the extension
+        vertex_binding_divisors.clear();
     }
     const bool has_tess_stages = spv_modules[1] || spv_modules[2];
     auto input_assembly_topology = MaxwellToVK::PrimitiveTopology(device, key.state.topology);
@@ -706,8 +718,17 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         static_cast<VkBool32>(dynamic.depth_clamp_disabled == 0 ? VK_TRUE : VK_FALSE),
         .rasterizerDiscardEnable =
         static_cast<VkBool32>(dynamic.rasterize_enable == 0 ? VK_TRUE : VK_FALSE),
-        .polygonMode =
-        MaxwellToVK::PolygonMode(FixedPipelineState::UnpackPolygonMode(key.state.polygon_mode)),
+        // ARM Mali/Immortalis GPUs don't support fillModeNonSolid.
+        // Force VK_POLYGON_MODE_FILL when the device doesn't support non-solid fill modes
+        // to prevent VK_ERROR_FEATURE_NOT_PRESENT crashes.
+        .polygonMode = [&]() {
+            const auto mode = MaxwellToVK::PolygonMode(
+                FixedPipelineState::UnpackPolygonMode(key.state.polygon_mode));
+            if (mode != VK_POLYGON_MODE_FILL && !device.GetPhysical().GetFeatures().fillModeNonSolid) {
+                return VK_POLYGON_MODE_FILL;
+            }
+            return mode;
+        }(),
         .cullMode = static_cast<VkCullModeFlags>(
             dynamic.cull_enable ? MaxwellToVK::CullFace(dynamic.CullFace()) : VK_CULL_MODE_NONE),
         .frontFace = MaxwellToVK::FrontFace(dynamic.FrontFace()),
@@ -809,23 +830,52 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         for (size_t i = 0; i < mask_table.size(); ++i) {
             write_mask |= mask[i] ? mask_table[i] : 0;
         }
+        auto src_color = MaxwellToVK::BlendFactor(blend.SourceRGBFactor());
+        auto dst_color = MaxwellToVK::BlendFactor(blend.DestRGBFactor());
+        auto src_alpha = MaxwellToVK::BlendFactor(blend.SourceAlphaFactor());
+        auto dst_alpha = MaxwellToVK::BlendFactor(blend.DestAlphaFactor());
+
+        // ARM Mali/Immortalis GPUs don't support dualSrcBlend. Replace SRC1 blend
+        // factors with approximate equivalents to prevent pipeline creation crashes.
+        // SRC1_COLOR/ALPHA → SRC_COLOR/ALPHA, ONE_MINUS variants similarly mapped.
+        if (!device.GetPhysical().GetFeatures().dualSrcBlend) {
+            const auto fixup = [](VkBlendFactor f) -> VkBlendFactor {
+                switch (f) {
+                case VK_BLEND_FACTOR_SRC1_COLOR:          return VK_BLEND_FACTOR_SRC_COLOR;
+                case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+                case VK_BLEND_FACTOR_SRC1_ALPHA:          return VK_BLEND_FACTOR_SRC_ALPHA;
+                case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                default: return f;
+                }
+            };
+            src_color = fixup(src_color);
+            dst_color = fixup(dst_color);
+            src_alpha = fixup(src_alpha);
+            dst_alpha = fixup(dst_alpha);
+        }
+
         cb_attachments.push_back({
             .blendEnable = blend.enable != 0,
-            .srcColorBlendFactor = MaxwellToVK::BlendFactor(blend.SourceRGBFactor()),
-            .dstColorBlendFactor = MaxwellToVK::BlendFactor(blend.DestRGBFactor()),
+            .srcColorBlendFactor = src_color,
+            .dstColorBlendFactor = dst_color,
             .colorBlendOp = MaxwellToVK::BlendEquation(blend.EquationRGB()),
-            .srcAlphaBlendFactor = MaxwellToVK::BlendFactor(blend.SourceAlphaFactor()),
-            .dstAlphaBlendFactor = MaxwellToVK::BlendFactor(blend.DestAlphaFactor()),
+            .srcAlphaBlendFactor = src_alpha,
+            .dstAlphaBlendFactor = dst_alpha,
             .alphaBlendOp = MaxwellToVK::BlendEquation(blend.EquationAlpha()),
             .colorWriteMask = write_mask,
         });
     }
+    // ARM Mali/Immortalis GPUs don't support logicOp. Enabling it when the feature
+    // is not available causes VK_ERROR_FEATURE_NOT_PRESENT. Disable it gracefully —
+    // this may cause minor visual artifacts in UI rendering but prevents crashes.
+    const bool logic_op_supported = device.GetPhysical().GetFeatures().logicOp;
     const VkPipelineColorBlendStateCreateInfo color_blend_ci{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .logicOpEnable = dynamic.logic_op_enable != 0,
-        .logicOp = static_cast<VkLogicOp>(dynamic.logic_op.Value()),
+        .logicOpEnable = logic_op_supported && dynamic.logic_op_enable != 0,
+        .logicOp = logic_op_supported ? static_cast<VkLogicOp>(dynamic.logic_op.Value())
+                                      : VK_LOGIC_OP_COPY,
         .attachmentCount = static_cast<u32>(cb_attachments.size()),
         .pAttachments = cb_attachments.data(),
         .blendConstants = {}
@@ -946,27 +996,36 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     }
 
-    pipeline = device.GetLogical().CreateGraphicsPipeline({
-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = flags,
-        .stageCount = static_cast<u32>(shader_stages.size()),
-        .pStages = shader_stages.data(),
-        .pVertexInputState = &vertex_input_ci,
-        .pInputAssemblyState = &input_assembly_ci,
-        .pTessellationState = &tessellation_ci,
-        .pViewportState = &viewport_ci,
-        .pRasterizationState = &rasterization_ci,
-        .pMultisampleState = &multisample_ci,
-        .pDepthStencilState = &depth_stencil_ci,
-        .pColorBlendState = &color_blend_ci,
-        .pDynamicState = &dynamic_state_ci,
-        .layout = *pipeline_layout,
-        .renderPass = render_pass,
-        .subpass = 0,
-        .basePipelineHandle = nullptr,
-        .basePipelineIndex = 0,
-    }, *pipeline_cache);
+    try {
+        pipeline = device.GetLogical().CreateGraphicsPipeline({
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = flags,
+            .stageCount = static_cast<u32>(shader_stages.size()),
+            .pStages = shader_stages.data(),
+            .pVertexInputState = &vertex_input_ci,
+            .pInputAssemblyState = &input_assembly_ci,
+            .pTessellationState = &tessellation_ci,
+            .pViewportState = &viewport_ci,
+            .pRasterizationState = &rasterization_ci,
+            .pMultisampleState = &multisample_ci,
+            .pDepthStencilState = &depth_stencil_ci,
+            .pColorBlendState = &color_blend_ci,
+            .pDynamicState = &dynamic_state_ci,
+            .layout = *pipeline_layout,
+            .renderPass = render_pass,
+            .subpass = 0,
+            .basePipelineHandle = nullptr,
+            .basePipelineIndex = 0,
+        }, *pipeline_cache);
+    } catch (const vk::Exception& e) {
+        LOG_ERROR(Render_Vulkan,
+                  "Graphics pipeline creation failed: {}. "
+                  "Skipping draw calls for this pipeline.",
+                  e.what());
+        is_pipeline_failed.store(true, std::memory_order::relaxed);
+        return;
+    }
 
     // Log graphics pipeline creation
     if (Settings::values.gpu_logging_enabled.GetValue()) {

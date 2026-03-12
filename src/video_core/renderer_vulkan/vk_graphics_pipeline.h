@@ -171,6 +171,7 @@ private:
     std::condition_variable build_condvar;
     std::mutex build_mutex;
     std::atomic_bool is_built{false};
+    std::atomic_bool is_pipeline_failed{false};
     bool uses_push_descriptor{false};
 };
 
